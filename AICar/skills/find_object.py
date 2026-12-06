@@ -56,6 +56,14 @@ BEEP_MS = 200
 BEEP_GAP_MS = 200
 BUZZER_OFF = f"{cmd.CMD_BUZZER}#0\n"
 
+# COCO-pretrained YOLO; downloaded next to main.py on first use.
+YOLO_MODEL_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "yolo11n.pt")
+YOLO_SPORTS_BALL_CLASS = 32
+# Low on purpose: the multi-frame confirmation filters out flukes.
+YOLO_MIN_CONF = 0.2
+# Share of a YOLO ball box that must pass the red mask (a full ball fills ~0.785 of its box).
+MIN_RED_IN_BOX = 0.2
+
 DEBUG_IMAGE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "find_ball_debug.jpg")
 
 # offset: -1 at the left edge, 1 at the right; radius_frac: radius / frame width.
@@ -97,6 +105,39 @@ def detect_red_ball(img):
     return Ball(offset=(x - w / 2) / (w / 2), radius_frac=r / w, touches_bottom=y + r >= h * 0.97)
 
 
+_yolo = None
+
+
+def load_yolo():
+    global _yolo
+    if _yolo is None:
+        # Lazy import: ultralytics pulls in PyTorch, which takes a few seconds to load.
+        from ultralytics import YOLO
+        _yolo = YOLO(YOLO_MODEL_PATH)
+    return _yolo
+
+
+def detect_ball(img):
+    """Return the biggest red ball YOLO finds, else fall back to the colour detector; None if neither sees one."""
+    h, w = img.shape[:2]
+    result = load_yolo().predict(img, classes=[YOLO_SPORTS_BALL_CLASS], conf=YOLO_MIN_CONF, verbose=False)[0]
+    mask = red_mask(img)
+    best = None
+    for x1, y1, x2, y2 in result.boxes.xyxy.tolist():
+        box = mask[int(y1):int(y2), int(x1):int(x2)]
+        if box.size == 0 or np.count_nonzero(box) / box.size < MIN_RED_IN_BOX:
+            continue
+        # The longer side is the diameter even when the frame edge clips the ball.
+        r = max(x2 - x1, y2 - y1) / 2
+        if best is None or r > best[2]:
+            best = ((x1 + x2) / 2, y2, r)
+    if best is None:
+        # COCO's "sports ball" can miss plain toy balls, so keep the colour detector as a backup.
+        return detect_red_ball(img)
+    x, bottom, r = best
+    return Ball(offset=(x - w / 2) / (w / 2), radius_frac=r / w, touches_bottom=bottom >= h * 0.97)
+
+
 def is_close(ball):
     return (ball.radius_frac >= CLOSE_RADIUS_FRAC
             or (ball.touches_bottom and ball.radius_frac >= CLOSE_CLIPPED_RADIUS_FRAC))
@@ -129,6 +170,7 @@ class FindRedBall:
         if not self.tcp.connect_Flag:
             print("Find ball: car is not connected")
             return
+        load_yolo()
         self._search_pulses = 0
         self._search_dir = SEARCH_DIRECTION
         self._set_running(True)
@@ -180,7 +222,7 @@ class FindRedBall:
     def _poll_frame(self):
         frame = self._frame
         if frame and frame[0] >= self._look_since:
-            self._look_then(detect_red_ball(frame[1]))
+            self._look_then(detect_ball(frame[1]))
         elif time.monotonic() > self._look_deadline:
             print("Find ball: no video frames; open the video first")
             self.stop()

@@ -2,3 +2,4 @@ PyQt5==5.15.11
 Pillow==9.1.1
 opencv-python-headless==4.11.0.86
 numpy==2.4.6
+ultralytics==8.4.228
