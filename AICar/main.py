@@ -16,7 +16,8 @@ from Client_Ui import Ui_Client
 from car_client import CarClient
 from skills.spin import Spin
 from skills.circle import Circle
-from skills.find_object import FindRedBall, detect_any_ball, detect_person, is_person_close
+from skills.find_object import FindRedBall, detect_any_ball, detect_person, is_person_close, set_save_frames
+from skills.follow_person import FollowPerson
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import *
@@ -100,6 +101,11 @@ class mywindow(QWidget, Ui_Client):
         self.Btn_FindAnyBall.setGeometry(520, 10, 100, 30)
         self.Btn_FindPerson = QtWidgets.QPushButton("Find Person", self.workspace)
         self.Btn_FindPerson.setGeometry(630, 10, 100, 30)
+        self.Btn_FollowPerson = QtWidgets.QPushButton("Follow Person", self.workspace)
+        self.Btn_FollowPerson.setGeometry(10, 50, 110, 30)
+        self.Chk_SaveFrames = QtWidgets.QCheckBox("Save frames", self.workspace)
+        self.Chk_SaveFrames.setGeometry(130, 50, 120, 30)
+        self.Chk_SaveFrames.toggled.connect(set_save_frames)
 
         self.endChar='\n'
         self.intervalChar='#'
@@ -138,6 +144,7 @@ class mywindow(QWidget, Ui_Client):
         self.TCP=CarClient()
         self.servo1=90; self.servo2=90
         self.cam_centered = False
+        self.face_defaulted = False
 
         self.spin_skill = Spin(self.TCP, self.on_spin_state_changed)
         self.Btn_SpinLeft.clicked.connect(lambda: self.spin_skill.toggle(Spin.LEFT))
@@ -155,6 +162,9 @@ class mywindow(QWidget, Ui_Client):
 
         self.find_person_skill = FindRedBall(self.TCP, self.on_find_person_state_changed, detect_person, is_person_close)
         self.Btn_FindPerson.clicked.connect(lambda: self.on_btn_find_ball(self.find_person_skill))
+
+        self.follow_person_skill = FollowPerson(self.TCP, self.on_follow_person_state_changed)
+        self.Btn_FollowPerson.clicked.connect(lambda: self.on_btn_find_ball(self.follow_person_skill))
 
         self.setFocusPolicy(Qt.StrongFocus)
         self.progress_Power.setMinimum(0); self.progress_Power.setMaximum(100)
@@ -196,6 +206,7 @@ class mywindow(QWidget, Ui_Client):
             self.find_ball_skill.stop()
             self.find_any_ball_skill.stop()
             self.find_person_skill.stop()
+            self.follow_person_skill.stop()
             if self.Btn_Video.text() == 'Open Video':
                 self.on_btn_video()
         skill.toggle()
@@ -208,6 +219,20 @@ class mywindow(QWidget, Ui_Client):
 
     def on_find_person_state_changed(self, running):
         self.Btn_FindPerson.setText("Stop" if running else "Find Person")
+        self.raise_camera_for_person(running)
+
+    def on_follow_person_state_changed(self, running):
+        self.Btn_FollowPerson.setText("Stop" if running else "Follow Person")
+        self.raise_camera_for_person(running)
+
+    def raise_camera_for_person(self, running):
+        # One "Up" step while looking for a person, then back to where it was.
+        if running:
+            self.servo2_before_person = self.servo2
+            self.on_btn_Up()
+        else:
+            self.servo2 = self.servo2_before_person
+            self.VSlider_Servo2.setValue(self.servo2)
 
     def update_battery_style(self, value):
         if value > 60: color = "#4CAF50"
@@ -405,6 +430,7 @@ class mywindow(QWidget, Ui_Client):
             self.find_ball_skill.stop()
             self.find_any_ball_skill.stop()
             self.find_person_skill.stop()
+            self.follow_person_skill.stop()
             self.TCP.stop()
             self.current_video_source_pixmap = self.original_car_pixmap
             self.update_video_pixmap()
@@ -550,7 +576,8 @@ class mywindow(QWidget, Ui_Client):
 
     def _decode_frame(self, jpg):
         # Runs on the network thread. Drop frames while the UI is still drawing so latency never builds up.
-        ball_skill = next((s for s in (self.find_ball_skill, self.find_any_ball_skill, self.find_person_skill) if s.running), None)
+        ball_skill = next((s for s in (self.find_ball_skill, self.find_any_ball_skill, self.find_person_skill,
+                                         self.follow_person_skill) if s.running), None)
         if self._frame_pending and not ball_skill:
             return
         img = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -600,6 +627,20 @@ class mywindow(QWidget, Ui_Client):
                 self.on_btn_Right()
             else:
                 self.send_servo_command()
+            self.apply_matrix_face()
+
+    def apply_matrix_face(self):
+        checks = (self.checkBox_Matrix_Mode1, self.checkBox_Matrix_Mode2, self.checkBox_Matrix_Mode3, self.checkBox_Matrix_Mode4)
+        if not self.face_defaulted:
+            self.face_defaulted = True
+            if not self.checkBox_Matrix_Mode4.isChecked():
+                # stateChanged -> MatrixChange sends the mode and unchecks the others.
+                self.checkBox_Matrix_Mode4.setChecked(True)
+                return
+        # The car resets on reconnect, so re-send whichever face is selected.
+        current = next((c for c in checks if c.isChecked()), None)
+        if current:
+            self.MatrixChange(current)
 
     def closeEvent(self, event):
         self.TCP.stop()

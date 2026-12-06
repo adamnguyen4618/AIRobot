@@ -22,12 +22,15 @@ TURN_SPEED = 1600
 SEARCH_PULSE_MS = 175
 SEARCH_DIRECTION = 1
 MAX_SEARCH_PULSES = 26
+# The first search after Start gets an extra round; re-searches after losing the target get one.
+FIRST_SEARCH_ROUNDS = 2
 
 # While standing still, skip frames that were already in flight so each look sees a fresh one.
 FRAME_LAG_S = 0.25
 # After a move, wait for the camera head to stop wobbling so the ball isn't blurred.
-SETTLE_S = 1.0
-SEARCH_SETTLE_S = 0.5
+SETTLE_S = 0.5
+# Search frames may still be blurred or lagging; a sighting is rechecked SETTLE_S after the stop.
+SEARCH_SETTLE_S = 0.15
 FRAME_POLL_MS = 50
 # Long enough to ride out a video dropout: stale detection (6 s) + reconnect delay + car reboot.
 LOOK_TIMEOUT_S = 15.0
@@ -121,6 +124,13 @@ def detect_red_ball(img):
 
 _yolo = None
 _last_yolo_plot = None
+_log_yolo = True
+_save_frames = False
+
+
+def set_save_frames(enabled):
+    global _save_frames
+    _save_frames = enabled
 
 
 def load_yolo():
@@ -151,9 +161,10 @@ def yolo_boxes(img, cls, last=None, to_target=ball_from_box):
     h, w = img.shape[:2]
     # Run on all classes at low confidence so the log shows what YOLO thinks the ball is when it misses it.
     result = load_yolo().predict(img, conf=YOLO_LOG_CONF, verbose=False)[0]
-    _last_yolo_plot = result.plot()
+    _last_yolo_plot = result.plot() if _save_frames else None
     seen = sorted(zip(result.boxes.conf.tolist(), result.boxes.cls.tolist(), result.boxes.xyxy.tolist()), reverse=True)
-    print("YOLO sees: " + (", ".join(f"{result.names[int(c)]} {p:.2f} ({b[2] - b[0]:.0f}px)" for p, c, b in seen[:3]) or "nothing"))
+    if _log_yolo:
+        print("YOLO sees: " + (", ".join(f"{result.names[int(c)]} {p:.2f} ({b[2] - b[0]:.0f}px)" for p, c, b in seen[:3]) or "nothing"))
 
     def tracks_last(b):
         t = to_target(b, w, h)
@@ -205,6 +216,8 @@ def is_person_close(person):
 class FindRedBall:
     """Spin in place until a ball is seen, drive to it in stop-and-look steps, then beep three times."""
 
+    search_forever = False
+
     def __init__(self, tcp, on_state_changed=None, detect=detect_ball, is_close=is_close):
         self.tcp = tcp
         self.on_state_changed = on_state_changed  # called with (running)
@@ -217,6 +230,8 @@ class FindRedBall:
         self._timer = QTimer()
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._fire)
+        self._scan_timer = QTimer()
+        self._scan_timer.timeout.connect(self._scan)
 
     def feed_frame(self, img):
         self._frame = (time.monotonic(), img)
@@ -233,10 +248,11 @@ class FindRedBall:
             return
         load_yolo()
         self._debug_dir = os.path.join(DEBUG_FRAMES_DIR, time.strftime("%Y%m%d-%H%M%S"))
-        os.makedirs(self._debug_dir, exist_ok=True)
         self._look_count = 0
-        print(f"Find ball: saving looked-at frames to {self._debug_dir}")
+        if _save_frames:
+            print(f"Find ball: saving looked-at frames to {self._debug_dir}")
         self._search_pulses = 0
+        self._search_limit = FIRST_SEARCH_ROUNDS * MAX_SEARCH_PULSES
         self._search_dir = SEARCH_DIRECTION
         self._approaching = False
         self._set_running(True)
@@ -244,6 +260,7 @@ class FindRedBall:
 
     def stop(self):
         self._timer.stop()
+        self._scan_timer.stop()
         self._next = None
         if not self.running:
             return
@@ -297,26 +314,64 @@ class FindRedBall:
         else:
             self._after(FRAME_POLL_MS, self._poll_frame)
 
-    def _on_search_look(self, ball):
+    def _on_search_look(self, ball, scan=True):
+        self._scan_timer.stop()
         if ball:
-            self._first_sighting = ball
-            self._confirmations = 1
-            self._look(self._on_confirm_look)
+            # The short search settle can catch a lagging mid-spin frame, so recheck once the car has fully settled.
+            self._recheck_sighting(SETTLE_S - SEARCH_SETTLE_S)
             return
-        if self._search_pulses >= MAX_SEARCH_PULSES:
+        if not self.search_forever and self._search_pulses >= self._search_limit:
             print("Find ball: no ball found")
             self._save_debug_image()
             self.stop()
             return
         self._search_pulses += 1
         self._turn(self._search_dir, SEARCH_PULSE_MS, self._on_search_look, SEARCH_SETTLE_S)
+        # Skipped right after a rejected sighting, or the same fluke would stop the spin again at once.
+        if scan and self.running:
+            self._scanned_at = time.monotonic()
+            self._scan_timer.start(FRAME_POLL_MS)
+
+    def _scan(self):
+        # Detect on every new frame while spinning, so a sighting stops the car without waiting for the step's look.
+        global _log_yolo
+        frame = self._frame
+        if not frame or frame[0] <= self._scanned_at:
+            return
+        self._scanned_at = frame[0]
+        _log_yolo = False
+        ball = self.detect(frame[1], None)
+        _log_yolo = True
+        if ball is None:
+            return
+        self._scan_timer.stop()
+        self._timer.stop()
+        self._next = None
+        self.tcp.send_motor_stop()
+        print(f"Find ball: spotted while spinning (offset={ball.offset:+.2f})")
+        self._save_look(frame[1], ball)
+        self._recheck_sighting(SETTLE_S)
+
+    def _recheck_sighting(self, wait_s):
+        self._first_sighting = None
+        self._confirmations = 0
+        self._look(self._on_confirm_look, wait_s)
 
     def _on_confirm_look(self, ball):
         first = self._first_sighting
+        if first is None:
+            if ball is None:
+                print("Find ball: sighting gone once the car settled")
+                self._on_search_look(None, scan=False)
+            else:
+                self._first_sighting = ball
+                self._confirmations = 1
+                self._look(self._on_confirm_look)
+            return
         if ball is None or abs(ball.offset - first.offset) > CONFIRM_MAX_SHIFT:
             print(f"Find ball: ignored unconfirmed sighting (offset={first.offset:+.2f} "
                   f"radius_frac={first.radius_frac:.3f})")
-            self._on_search_look(None)
+            self._on_search_look(None, scan=False)
             return
         self._confirmations += 1
         if self._confirmations < CONFIRM_LOOKS:
@@ -345,6 +400,7 @@ class FindRedBall:
                 print("Find ball: lost the ball, searching again")
                 self._approaching = False
                 self._search_pulses = 0
+                self._search_limit = MAX_SEARCH_PULSES
                 self._on_search_look(None)
             return
 
@@ -369,6 +425,10 @@ class FindRedBall:
 
     def _save_look(self, frame, ball):
         # Every detector runs YOLO first, so the plot is of the frame just looked at.
+        if _last_yolo_plot is None:
+            return
+        # Created on first save, since saving can be switched on mid-run.
+        os.makedirs(self._debug_dir, exist_ok=True)
         self._look_count += 1
         name = f"{self._look_count:03d}_{'ball' if ball else 'none'}.jpg"
         # Raw frame on the left so it can be re-tested without the drawn boxes.
@@ -376,6 +436,8 @@ class FindRedBall:
         print(f"  saved {name}")
 
     def _save_debug_image(self):
+        if not _save_frames:
+            return
         # Last frame next to what the detector counted as red (white), to see why the ball was missed.
         frame = self._frame[1]
         mask = cv2.cvtColor(red_mask(frame), cv2.COLOR_GRAY2BGR)
