@@ -2,3 +2,4 @@
 __pycache__/
 wifi_secrets.h
 find_ball_debug.jpg
+.venv/
