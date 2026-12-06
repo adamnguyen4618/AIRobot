@@ -3,4 +3,5 @@ __pycache__/
 wifi_secrets.h
 find_ball_debug.jpg
 .venv/
-yolo11n.pt
+yolo11*.pt
+debug_frames/

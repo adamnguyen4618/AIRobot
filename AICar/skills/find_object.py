@@ -49,6 +49,8 @@ CLOSE_RADIUS_FRAC = 0.4
 CLOSE_CLIPPED_RADIUS_FRAC = 0.3
 # Up close the ball can drop below the frame; if it was this big at the bottom edge when lost, it's right in front.
 LOST_UNDER_RADIUS_FRAC = 0.15
+# Too close, the clipped ball stops looking like a ball to YOLO; losing a centered ball this big means it's right in front.
+LOST_AHEAD_RADIUS_FRAC = 0.1
 
 BEEP_COUNT = 3
 BEEP_FREQ = 2000
@@ -56,15 +58,23 @@ BEEP_MS = 200
 BEEP_GAP_MS = 200
 BUZZER_OFF = f"{cmd.CMD_BUZZER}#0\n"
 
-# COCO-pretrained YOLO; downloaded next to main.py on first use.
-YOLO_MODEL_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "yolo11n.pt")
+# COCO-pretrained YOLO; downloaded next to main.py on first use. The nano model mislabels the car's low-res ball as car/dog.
+YOLO_MODEL_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "yolo11s.pt")
 YOLO_SPORTS_BALL_CLASS = 32
 # Low on purpose: the multi-frame confirmation filters out flukes.
 YOLO_MIN_CONF = 0.2
+YOLO_LOG_CONF = 0.05
+# Up close the ball fills the frame and YOLO's confidence collapses, so while approaching accept
+# weak "sports ball" boxes as long as they're where the ball was and not smaller.
+YOLO_TRACK_CONF = 0.05
+TRACK_MAX_SHIFT = 0.5
+TRACK_MIN_GROWTH = 0.7
 # Share of a YOLO ball box that must pass the red mask (a full ball fills ~0.785 of its box).
 MIN_RED_IN_BOX = 0.2
 
 DEBUG_IMAGE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "find_ball_debug.jpg")
+# Every frame a run looks at, with YOLO's boxes drawn, goes to a timestamped subfolder here.
+DEBUG_FRAMES_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "debug_frames")
 
 # offset: -1 at the left edge, 1 at the right; radius_frac: radius / frame width.
 Ball = namedtuple("Ball", "offset radius_frac touches_bottom")
@@ -106,6 +116,7 @@ def detect_red_ball(img):
 
 
 _yolo = None
+_last_yolo_plot = None
 
 
 def load_yolo():
@@ -117,25 +128,54 @@ def load_yolo():
     return _yolo
 
 
-def detect_ball(img):
+def yolo_ball_boxes(img, last=None):
+    """Return YOLO "sports ball" boxes as [x1, y1, x2, y2] lists; `last` is the ball being approached, if any."""
+    global _last_yolo_plot
+    w = img.shape[1]
+    # Run on all classes at low confidence so the log shows what YOLO thinks the ball is when it misses it.
+    result = load_yolo().predict(img, conf=YOLO_LOG_CONF, verbose=False)[0]
+    _last_yolo_plot = result.plot()
+    seen = sorted(zip(result.boxes.conf.tolist(), result.boxes.cls.tolist(), result.boxes.xyxy.tolist()), reverse=True)
+    print("YOLO sees: " + (", ".join(f"{result.names[int(c)]} {p:.2f} ({b[2] - b[0]:.0f}px)" for p, c, b in seen[:3]) or "nothing"))
+
+    def tracks_last(b):
+        offset = ((b[0] + b[2]) / 2 - w / 2) / (w / 2)
+        radius_frac = max(b[2] - b[0], b[3] - b[1]) / 2 / w
+        return (abs(offset - last.offset) <= TRACK_MAX_SHIFT
+                and radius_frac >= last.radius_frac * TRACK_MIN_GROWTH)
+
+    return [b for p, c, b in seen if int(c) == YOLO_SPORTS_BALL_CLASS and (
+        p >= YOLO_MIN_CONF or (last is not None and p >= YOLO_TRACK_CONF and tracks_last(b)))]
+
+
+def biggest_ball(boxes, w, h):
+    # The longer side is the diameter even when the frame edge clips the ball.
+    best = max(boxes, key=lambda b: max(b[2] - b[0], b[3] - b[1]), default=None)
+    if best is None:
+        return None
+    x1, y1, x2, y2 = best
+    r = max(x2 - x1, y2 - y1) / 2
+    x = (x1 + x2) / 2
+    return Ball(offset=(x - w / 2) / (w / 2), radius_frac=r / w, touches_bottom=y2 >= h * 0.97)
+
+
+def detect_ball(img, last=None):
     """Return the biggest red ball YOLO finds, else fall back to the colour detector; None if neither sees one."""
     h, w = img.shape[:2]
-    result = load_yolo().predict(img, classes=[YOLO_SPORTS_BALL_CLASS], conf=YOLO_MIN_CONF, verbose=False)[0]
     mask = red_mask(img)
-    best = None
-    for x1, y1, x2, y2 in result.boxes.xyxy.tolist():
+    red_boxes = []
+    for x1, y1, x2, y2 in yolo_ball_boxes(img, last):
         box = mask[int(y1):int(y2), int(x1):int(x2)]
-        if box.size == 0 or np.count_nonzero(box) / box.size < MIN_RED_IN_BOX:
-            continue
-        # The longer side is the diameter even when the frame edge clips the ball.
-        r = max(x2 - x1, y2 - y1) / 2
-        if best is None or r > best[2]:
-            best = ((x1 + x2) / 2, y2, r)
-    if best is None:
-        # COCO's "sports ball" can miss plain toy balls, so keep the colour detector as a backup.
-        return detect_red_ball(img)
-    x, bottom, r = best
-    return Ball(offset=(x - w / 2) / (w / 2), radius_frac=r / w, touches_bottom=bottom >= h * 0.97)
+        if box.size and np.count_nonzero(box) / box.size >= MIN_RED_IN_BOX:
+            red_boxes.append((x1, y1, x2, y2))
+    # COCO's "sports ball" can miss plain toy balls, so keep the colour detector as a backup.
+    return biggest_ball(red_boxes, w, h) or detect_red_ball(img)
+
+
+def detect_any_ball(img, last=None):
+    """Return the biggest ball of any colour YOLO finds, or None."""
+    h, w = img.shape[:2]
+    return biggest_ball(yolo_ball_boxes(img, last), w, h)
 
 
 def is_close(ball):
@@ -144,11 +184,12 @@ def is_close(ball):
 
 
 class FindRedBall:
-    """Spin in place until a red ball is seen, drive to it in stop-and-look steps, then beep three times."""
+    """Spin in place until a ball is seen, drive to it in stop-and-look steps, then beep three times."""
 
-    def __init__(self, tcp, on_state_changed=None):
+    def __init__(self, tcp, on_state_changed=None, detect=detect_ball):
         self.tcp = tcp
         self.on_state_changed = on_state_changed  # called with (running)
+        self.detect = detect
         self.running = False
         self._frame = None  # (received_at, bgr image); written by the network thread
         self._next = None
@@ -171,8 +212,13 @@ class FindRedBall:
             print("Find ball: car is not connected")
             return
         load_yolo()
+        self._debug_dir = os.path.join(DEBUG_FRAMES_DIR, time.strftime("%Y%m%d-%H%M%S"))
+        os.makedirs(self._debug_dir, exist_ok=True)
+        self._look_count = 0
+        print(f"Find ball: saving looked-at frames to {self._debug_dir}")
         self._search_pulses = 0
         self._search_dir = SEARCH_DIRECTION
+        self._approaching = False
         self._set_running(True)
         self._look(self._on_search_look)
 
@@ -222,7 +268,9 @@ class FindRedBall:
     def _poll_frame(self):
         frame = self._frame
         if frame and frame[0] >= self._look_since:
-            self._look_then(detect_ball(frame[1]))
+            ball = self.detect(frame[1], self._last_ball if self._approaching else None)
+            self._save_look(frame[1], ball)
+            self._look_then(ball)
         elif time.monotonic() > self._look_deadline:
             print("Find ball: no video frames; open the video first")
             self.stop()
@@ -236,7 +284,7 @@ class FindRedBall:
             self._look(self._on_confirm_look)
             return
         if self._search_pulses >= MAX_SEARCH_PULSES:
-            print("Find ball: no red ball found")
+            print("Find ball: no ball found")
             self._save_debug_image()
             self.stop()
             return
@@ -257,6 +305,7 @@ class FindRedBall:
         print(f"Find ball: ball spotted (offset={ball.offset:+.2f} radius_frac={ball.radius_frac:.3f}), approaching")
         self._misses = 0
         self._last_ball = ball
+        self._approaching = True
         self._on_approach_look(ball)
 
     def _on_approach_look(self, ball):
@@ -268,9 +317,13 @@ class FindRedBall:
             elif last.touches_bottom and last.radius_frac >= LOST_UNDER_RADIUS_FRAC:
                 print("Find ball: ball went below the camera, reached the ball")
                 self._found()
+            elif abs(last.offset) <= ALIGN_TOLERANCE and last.radius_frac >= LOST_AHEAD_RADIUS_FRAC:
+                print("Find ball: ball too close to recognize, reached the ball")
+                self._found()
             else:
                 # Resume searching toward the side the ball was last seen on.
                 print("Find ball: lost the ball, searching again")
+                self._approaching = False
                 self._search_pulses = 0
                 self._on_search_look(None)
             return
@@ -293,6 +346,14 @@ class FindRedBall:
             steer = STEER_GAIN * ball.offset
             self._drive(int(DRIVE_SPEED * (1 + steer)), int(DRIVE_SPEED * (1 - steer)), ms,
                         self._on_approach_look)
+
+    def _save_look(self, frame, ball):
+        # Every detector runs YOLO first, so the plot is of the frame just looked at.
+        self._look_count += 1
+        name = f"{self._look_count:03d}_{'ball' if ball else 'none'}.jpg"
+        # Raw frame on the left so it can be re-tested without the drawn boxes.
+        cv2.imwrite(os.path.join(self._debug_dir, name), np.hstack([frame, _last_yolo_plot]))
+        print(f"  saved {name}")
 
     def _save_debug_image(self):
         # Last frame next to what the detector counted as red (white), to see why the ball was missed.
