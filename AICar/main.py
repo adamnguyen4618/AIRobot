@@ -16,7 +16,7 @@ from Client_Ui import Ui_Client
 from car_client import CarClient
 from skills.spin import Spin
 from skills.circle import Circle
-from skills.find_object import FindRedBall, detect_any_ball, detect_person
+from skills.find_object import FindRedBall, detect_any_ball, detect_person, is_person_close
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import *
@@ -137,6 +137,7 @@ class mywindow(QWidget, Ui_Client):
 
         self.TCP=CarClient()
         self.servo1=90; self.servo2=90
+        self.cam_centered = False
 
         self.spin_skill = Spin(self.TCP, self.on_spin_state_changed)
         self.Btn_SpinLeft.clicked.connect(lambda: self.spin_skill.toggle(Spin.LEFT))
@@ -152,7 +153,7 @@ class mywindow(QWidget, Ui_Client):
         self.find_any_ball_skill = FindRedBall(self.TCP, self.on_find_any_ball_state_changed, detect_any_ball)
         self.Btn_FindAnyBall.clicked.connect(lambda: self.on_btn_find_ball(self.find_any_ball_skill))
 
-        self.find_person_skill = FindRedBall(self.TCP, self.on_find_person_state_changed, detect_person)
+        self.find_person_skill = FindRedBall(self.TCP, self.on_find_person_state_changed, detect_person, is_person_close)
         self.Btn_FindPerson.clicked.connect(lambda: self.on_btn_find_ball(self.find_person_skill))
 
         self.setFocusPolicy(Qt.StrongFocus)
@@ -593,7 +594,12 @@ class mywindow(QWidget, Ui_Client):
         self.setWindowTitle(f"Freenove - {status}")
         # The car reboots on every reconnect and resets its servos, so re-apply the app's camera position.
         if status == 'connected':
-            self.send_servo_command()
+            if not self.cam_centered:
+                # Physical center is one "Right" step off 90; nudge once per session (later reconnects re-apply it).
+                self.cam_centered = True
+                self.on_btn_Right()
+            else:
+                self.send_servo_command()
 
     def closeEvent(self, event):
         self.TCP.stop()

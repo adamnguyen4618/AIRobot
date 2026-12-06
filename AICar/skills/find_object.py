@@ -27,6 +27,7 @@ MAX_SEARCH_PULSES = 26
 FRAME_LAG_S = 0.25
 # After a move, wait for the camera head to stop wobbling so the ball isn't blurred.
 SETTLE_S = 1.0
+SEARCH_SETTLE_S = 0.5
 FRAME_POLL_MS = 50
 # Long enough to ride out a video dropout: stale detection (6 s) + reconnect delay + car reboot.
 LOOK_TIMEOUT_S = 15.0
@@ -47,6 +48,8 @@ MAX_MISSES = 3
 # Ball radius / frame width at which it counts as reached; tune on the real car and ball.
 CLOSE_RADIUS_FRAC = 0.4
 CLOSE_CLIPPED_RADIUS_FRAC = 0.3
+# Half the person's box width / frame width; their box nearly always touches the bottom up close, so no clipped rule.
+PERSON_CLOSE_RADIUS_FRAC = 0.38
 # Up close the ball can drop below the frame; if it was this big at the bottom edge when lost, it's right in front.
 LOST_UNDER_RADIUS_FRAC = 0.15
 # Too close, the clipped ball stops looking like a ball to YOLO; losing a centered ball this big means it's right in front.
@@ -195,13 +198,18 @@ def is_close(ball):
             or (ball.touches_bottom and ball.radius_frac >= CLOSE_CLIPPED_RADIUS_FRAC))
 
 
+def is_person_close(person):
+    return person.radius_frac >= PERSON_CLOSE_RADIUS_FRAC
+
+
 class FindRedBall:
     """Spin in place until a ball is seen, drive to it in stop-and-look steps, then beep three times."""
 
-    def __init__(self, tcp, on_state_changed=None, detect=detect_ball):
+    def __init__(self, tcp, on_state_changed=None, detect=detect_ball, is_close=is_close):
         self.tcp = tcp
         self.on_state_changed = on_state_changed  # called with (running)
         self.detect = detect
+        self.is_close = is_close
         self.running = False
         self._frame = None  # (received_at, bgr image); written by the network thread
         self._next = None
@@ -254,21 +262,21 @@ class FindRedBall:
         if fn and self.running:
             fn()
 
-    def _drive(self, left, right, ms, then):
+    def _drive(self, left, right, ms, then, settle_s=SETTLE_S):
         if not self.tcp.sendData(f"{cmd.CMD_MOTOR}#{left}#{left}#{right}#{right}\n"):
             print("Find ball: lost connection")
             self.stop()
             return
-        self._after(ms, lambda: self._halt_then_look(then))
+        self._after(ms, lambda: self._halt_then_look(then, settle_s))
 
-    def _turn(self, direction, ms, then):
+    def _turn(self, direction, ms, then, settle_s=SETTLE_S):
         # Positive direction turns right (clockwise), matching Spin.
         left = TURN_SPEED * direction
-        self._drive(left, -left, ms, then)
+        self._drive(left, -left, ms, then, settle_s)
 
-    def _halt_then_look(self, then):
+    def _halt_then_look(self, then, settle_s):
         self.tcp.send_motor_stop()
-        self._look(then, SETTLE_S)
+        self._look(then, settle_s)
 
     def _look(self, then, wait_s=FRAME_LAG_S):
         now = time.monotonic()
@@ -301,7 +309,7 @@ class FindRedBall:
             self.stop()
             return
         self._search_pulses += 1
-        self._turn(self._search_dir, SEARCH_PULSE_MS, self._on_search_look)
+        self._turn(self._search_dir, SEARCH_PULSE_MS, self._on_search_look, SEARCH_SETTLE_S)
 
     def _on_confirm_look(self, ball):
         first = self._first_sighting
@@ -344,8 +352,8 @@ class FindRedBall:
         self._last_ball = ball
         self._search_dir = 1 if ball.offset > 0 else -1
         print(f"Find ball: offset={ball.offset:+.2f} radius_frac={ball.radius_frac:.3f} "
-              f"touches_bottom={ball.touches_bottom} close={is_close(ball)}")
-        if is_close(ball):
+              f"touches_bottom={ball.touches_bottom} close={self.is_close(ball)}")
+        if self.is_close(ball):
             print("Find ball: reached the ball")
             self._found()
         elif abs(ball.offset) > ALIGN_TOLERANCE:
