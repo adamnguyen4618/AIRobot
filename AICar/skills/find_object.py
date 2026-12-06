@@ -60,6 +60,7 @@ BUZZER_OFF = f"{cmd.CMD_BUZZER}#0\n"
 
 # COCO-pretrained YOLO; downloaded next to main.py on first use. The nano model mislabels the car's low-res ball as car/dog.
 YOLO_MODEL_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "yolo11s.pt")
+YOLO_PERSON_CLASS = 0
 YOLO_SPORTS_BALL_CLASS = 32
 # Low on purpose: the multi-frame confirmation filters out flukes.
 YOLO_MIN_CONF = 0.2
@@ -128,10 +129,23 @@ def load_yolo():
     return _yolo
 
 
-def yolo_ball_boxes(img, last=None):
-    """Return YOLO "sports ball" boxes as [x1, y1, x2, y2] lists; `last` is the ball being approached, if any."""
+def ball_from_box(b, w, h):
+    x1, y1, x2, y2 = b
+    # The longer side is the diameter even when the frame edge clips the ball.
+    r = max(x2 - x1, y2 - y1) / 2
+    return Ball(offset=((x1 + x2) / 2 - w / 2) / (w / 2), radius_frac=r / w, touches_bottom=y2 >= h * 0.97)
+
+
+def person_from_box(b, w, h):
+    x1, y1, x2, y2 = b
+    # The frame cuts off a person's height long before the car is close, so size them by width.
+    return Ball(offset=((x1 + x2) / 2 - w / 2) / (w / 2), radius_frac=(x2 - x1) / 2 / w, touches_bottom=y2 >= h * 0.97)
+
+
+def yolo_boxes(img, cls, last=None, to_target=ball_from_box):
+    """Return YOLO boxes of class `cls` as [x1, y1, x2, y2] lists; `last` is the target being approached, if any."""
     global _last_yolo_plot
-    w = img.shape[1]
+    h, w = img.shape[:2]
     # Run on all classes at low confidence so the log shows what YOLO thinks the ball is when it misses it.
     result = load_yolo().predict(img, conf=YOLO_LOG_CONF, verbose=False)[0]
     _last_yolo_plot = result.plot()
@@ -139,24 +153,16 @@ def yolo_ball_boxes(img, last=None):
     print("YOLO sees: " + (", ".join(f"{result.names[int(c)]} {p:.2f} ({b[2] - b[0]:.0f}px)" for p, c, b in seen[:3]) or "nothing"))
 
     def tracks_last(b):
-        offset = ((b[0] + b[2]) / 2 - w / 2) / (w / 2)
-        radius_frac = max(b[2] - b[0], b[3] - b[1]) / 2 / w
-        return (abs(offset - last.offset) <= TRACK_MAX_SHIFT
-                and radius_frac >= last.radius_frac * TRACK_MIN_GROWTH)
+        t = to_target(b, w, h)
+        return (abs(t.offset - last.offset) <= TRACK_MAX_SHIFT
+                and t.radius_frac >= last.radius_frac * TRACK_MIN_GROWTH)
 
-    return [b for p, c, b in seen if int(c) == YOLO_SPORTS_BALL_CLASS and (
+    return [b for p, c, b in seen if int(c) == cls and (
         p >= YOLO_MIN_CONF or (last is not None and p >= YOLO_TRACK_CONF and tracks_last(b)))]
 
 
-def biggest_ball(boxes, w, h):
-    # The longer side is the diameter even when the frame edge clips the ball.
-    best = max(boxes, key=lambda b: max(b[2] - b[0], b[3] - b[1]), default=None)
-    if best is None:
-        return None
-    x1, y1, x2, y2 = best
-    r = max(x2 - x1, y2 - y1) / 2
-    x = (x1 + x2) / 2
-    return Ball(offset=(x - w / 2) / (w / 2), radius_frac=r / w, touches_bottom=y2 >= h * 0.97)
+def biggest_ball(boxes, w, h, to_target=ball_from_box):
+    return max((to_target(b, w, h) for b in boxes), key=lambda t: t.radius_frac, default=None)
 
 
 def detect_ball(img, last=None):
@@ -164,7 +170,7 @@ def detect_ball(img, last=None):
     h, w = img.shape[:2]
     mask = red_mask(img)
     red_boxes = []
-    for x1, y1, x2, y2 in yolo_ball_boxes(img, last):
+    for x1, y1, x2, y2 in yolo_boxes(img, YOLO_SPORTS_BALL_CLASS, last):
         box = mask[int(y1):int(y2), int(x1):int(x2)]
         if box.size and np.count_nonzero(box) / box.size >= MIN_RED_IN_BOX:
             red_boxes.append((x1, y1, x2, y2))
@@ -175,7 +181,13 @@ def detect_ball(img, last=None):
 def detect_any_ball(img, last=None):
     """Return the biggest ball of any colour YOLO finds, or None."""
     h, w = img.shape[:2]
-    return biggest_ball(yolo_ball_boxes(img, last), w, h)
+    return biggest_ball(yolo_boxes(img, YOLO_SPORTS_BALL_CLASS, last), w, h)
+
+
+def detect_person(img, last=None):
+    """Return the widest person YOLO finds, or None."""
+    h, w = img.shape[:2]
+    return biggest_ball(yolo_boxes(img, YOLO_PERSON_CLASS, last, person_from_box), w, h, person_from_box)
 
 
 def is_close(ball):

@@ -16,7 +16,7 @@ from Client_Ui import Ui_Client
 from car_client import CarClient
 from skills.spin import Spin
 from skills.circle import Circle
-from skills.find_object import FindRedBall, detect_any_ball
+from skills.find_object import FindRedBall, detect_any_ball, detect_person
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import *
@@ -98,6 +98,8 @@ class mywindow(QWidget, Ui_Client):
         self.Btn_FindBall.setGeometry(410, 10, 100, 30)
         self.Btn_FindAnyBall = QtWidgets.QPushButton("Find Any Ball", self.workspace)
         self.Btn_FindAnyBall.setGeometry(520, 10, 100, 30)
+        self.Btn_FindPerson = QtWidgets.QPushButton("Find Person", self.workspace)
+        self.Btn_FindPerson.setGeometry(630, 10, 100, 30)
 
         self.endChar='\n'
         self.intervalChar='#'
@@ -150,6 +152,9 @@ class mywindow(QWidget, Ui_Client):
         self.find_any_ball_skill = FindRedBall(self.TCP, self.on_find_any_ball_state_changed, detect_any_ball)
         self.Btn_FindAnyBall.clicked.connect(lambda: self.on_btn_find_ball(self.find_any_ball_skill))
 
+        self.find_person_skill = FindRedBall(self.TCP, self.on_find_person_state_changed, detect_person)
+        self.Btn_FindPerson.clicked.connect(lambda: self.on_btn_find_ball(self.find_person_skill))
+
         self.setFocusPolicy(Qt.StrongFocus)
         self.progress_Power.setMinimum(0); self.progress_Power.setMaximum(100)
         self.progress_Power.setValue(100)
@@ -189,6 +194,7 @@ class mywindow(QWidget, Ui_Client):
             self.circle_skill.stop()
             self.find_ball_skill.stop()
             self.find_any_ball_skill.stop()
+            self.find_person_skill.stop()
             if self.Btn_Video.text() == 'Open Video':
                 self.on_btn_video()
         skill.toggle()
@@ -198,6 +204,9 @@ class mywindow(QWidget, Ui_Client):
 
     def on_find_any_ball_state_changed(self, running):
         self.Btn_FindAnyBall.setText("Stop" if running else "Find Any Ball")
+
+    def on_find_person_state_changed(self, running):
+        self.Btn_FindPerson.setText("Stop" if running else "Find Person")
 
     def update_battery_style(self, value):
         if value > 60: color = "#4CAF50"
@@ -394,6 +403,7 @@ class mywindow(QWidget, Ui_Client):
             self.circle_skill.stop()
             self.find_ball_skill.stop()
             self.find_any_ball_skill.stop()
+            self.find_person_skill.stop()
             self.TCP.stop()
             self.current_video_source_pixmap = self.original_car_pixmap
             self.update_video_pixmap()
@@ -539,7 +549,7 @@ class mywindow(QWidget, Ui_Client):
 
     def _decode_frame(self, jpg):
         # Runs on the network thread. Drop frames while the UI is still drawing so latency never builds up.
-        ball_skill = next((s for s in (self.find_ball_skill, self.find_any_ball_skill) if s.running), None)
+        ball_skill = next((s for s in (self.find_ball_skill, self.find_any_ball_skill, self.find_person_skill) if s.running), None)
         if self._frame_pending and not ball_skill:
             return
         img = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
