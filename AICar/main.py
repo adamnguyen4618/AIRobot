@@ -16,6 +16,7 @@ from Client_Ui import Ui_Client
 from car_client import CarClient
 from skills.spin import Spin
 from skills.circle import Circle
+from skills.find_object import FindRedBall
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import *
@@ -30,6 +31,9 @@ def resource_path(relative_path):
     return os.path.join(base_path, relative_path)
 
 WORKSPACE_HEIGHT = 400  # px of design space below the 762x610 layout, reserved for new controls
+
+# Match the clockwise QTransform rotation applied to the displayed video.
+CV_ROTATIONS = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
 
 _app_nap_activity = None
 
@@ -90,6 +94,8 @@ class mywindow(QWidget, Ui_Client):
         self.Btn_CircleLeft.setGeometry(210, 10, 90, 30)
         self.Btn_CircleRight = QtWidgets.QPushButton("Circle Right", self.workspace)
         self.Btn_CircleRight.setGeometry(310, 10, 90, 30)
+        self.Btn_FindBall = QtWidgets.QPushButton("Find Ball", self.workspace)
+        self.Btn_FindBall.setGeometry(410, 10, 90, 30)
 
         self.endChar='\n'
         self.intervalChar='#'
@@ -136,6 +142,9 @@ class mywindow(QWidget, Ui_Client):
         self.Btn_CircleLeft.clicked.connect(lambda: self.circle_skill.toggle(Circle.LEFT))
         self.Btn_CircleRight.clicked.connect(lambda: self.circle_skill.toggle(Circle.RIGHT))
 
+        self.find_ball_skill = FindRedBall(self.TCP, self.on_find_ball_state_changed)
+        self.Btn_FindBall.clicked.connect(self.on_btn_find_ball)
+
         self.setFocusPolicy(Qt.StrongFocus)
         self.progress_Power.setMinimum(0); self.progress_Power.setMaximum(100)
         self.progress_Power.setValue(100)
@@ -168,6 +177,17 @@ class mywindow(QWidget, Ui_Client):
         button, label = ((self.Btn_CircleLeft, "Circle Left") if direction == Circle.LEFT
                          else (self.Btn_CircleRight, "Circle Right"))
         button.setText("Stop" if running else label)
+
+    def on_btn_find_ball(self):
+        if not self.find_ball_skill.running:
+            self.spin_skill.stop()
+            self.circle_skill.stop()
+            if self.Btn_Video.text() == 'Open Video':
+                self.on_btn_video()
+        self.find_ball_skill.toggle()
+
+    def on_find_ball_state_changed(self, running):
+        self.Btn_FindBall.setText("Stop" if running else "Find Ball")
 
     def update_battery_style(self, value):
         if value > 60: color = "#4CAF50"
@@ -362,6 +382,7 @@ class mywindow(QWidget, Ui_Client):
             self.TCP.set_video(False)
             self.spin_skill.stop()
             self.circle_skill.stop()
+            self.find_ball_skill.stop()
             self.TCP.stop()
             self.current_video_source_pixmap = self.original_car_pixmap
             self.update_video_pixmap()
@@ -507,10 +528,16 @@ class mywindow(QWidget, Ui_Client):
 
     def _decode_frame(self, jpg):
         # Runs on the network thread. Drop frames while the UI is still drawing so latency never builds up.
-        if self._frame_pending:
+        skill_wants_frame = self.find_ball_skill.running
+        if self._frame_pending and not skill_wants_frame:
             return
         img = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is None:
+            return
+        if skill_wants_frame:
+            angle = self.camera_angle
+            self.find_ball_skill.feed_frame(cv2.rotate(img, CV_ROTATIONS[angle]) if angle else img)
+        if self._frame_pending:
             return
         h, w = img.shape[:2]
         q_img = QImage(img.data, w, h, img.strides[0], QImage.Format_BGR888).copy()
@@ -543,6 +570,9 @@ class mywindow(QWidget, Ui_Client):
 
     def on_status_changed(self, status):
         self.setWindowTitle(f"Freenove - {status}")
+        # The car reboots on every reconnect and resets its servos, so re-apply the app's camera position.
+        if status == 'connected':
+            self.send_servo_command()
 
     def closeEvent(self, event):
         self.TCP.stop()
