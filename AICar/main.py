@@ -18,6 +18,7 @@ from skills.spin import Spin
 from skills.circle import Circle
 from skills.find_object import FindRedBall, detect_any_ball, detect_person, is_person_close, set_save_frames
 from skills.follow_person import FollowPerson
+from skills.read_command import ReadCommand
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import *
@@ -106,6 +107,8 @@ class mywindow(QWidget, Ui_Client):
         self.Chk_SaveFrames = QtWidgets.QCheckBox("Save frames", self.workspace)
         self.Chk_SaveFrames.setGeometry(130, 50, 120, 30)
         self.Chk_SaveFrames.toggled.connect(set_save_frames)
+        self.Btn_ReadCommand = QtWidgets.QPushButton("Read Command", self.workspace)
+        self.Btn_ReadCommand.setGeometry(260, 50, 120, 30)
 
         self.endChar='\n'
         self.intervalChar='#'
@@ -166,6 +169,9 @@ class mywindow(QWidget, Ui_Client):
         self.follow_person_skill = FollowPerson(self.TCP, self.on_follow_person_state_changed)
         self.Btn_FollowPerson.clicked.connect(lambda: self.on_btn_find_ball(self.follow_person_skill))
 
+        self.read_command_skill = ReadCommand(self.TCP, self.spin_skill, self.circle_skill, self.on_read_command_state_changed)
+        self.Btn_ReadCommand.clicked.connect(lambda: self.on_btn_find_ball(self.read_command_skill))
+
         self.setFocusPolicy(Qt.StrongFocus)
         self.progress_Power.setMinimum(0); self.progress_Power.setMaximum(100)
         self.progress_Power.setValue(100)
@@ -207,9 +213,13 @@ class mywindow(QWidget, Ui_Client):
             self.find_any_ball_skill.stop()
             self.find_person_skill.stop()
             self.follow_person_skill.stop()
+            self.read_command_skill.stop()
             if self.Btn_Video.text() == 'Open Video':
                 self.on_btn_video()
         skill.toggle()
+
+    def on_read_command_state_changed(self, running):
+        self.Btn_ReadCommand.setText("Stop" if running else "Read Command")
 
     def on_find_ball_state_changed(self, running):
         self.Btn_FindBall.setText("Stop" if running else "Find Red Ball")
@@ -431,6 +441,7 @@ class mywindow(QWidget, Ui_Client):
             self.find_any_ball_skill.stop()
             self.find_person_skill.stop()
             self.follow_person_skill.stop()
+            self.read_command_skill.stop()
             self.TCP.stop()
             self.current_video_source_pixmap = self.original_car_pixmap
             self.update_video_pixmap()
@@ -577,7 +588,7 @@ class mywindow(QWidget, Ui_Client):
     def _decode_frame(self, jpg):
         # Runs on the network thread. Drop frames while the UI is still drawing so latency never builds up.
         ball_skill = next((s for s in (self.find_ball_skill, self.find_any_ball_skill, self.find_person_skill,
-                                         self.follow_person_skill) if s.running), None)
+                                         self.follow_person_skill, self.read_command_skill) if s.running), None)
         if self._frame_pending and not ball_skill:
             return
         img = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)

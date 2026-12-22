@@ -1,6 +1,7 @@
 PyQt5==5.15.11
-Pillow==9.1.1
+Pillow==13.0.0
 opencv-python-headless==4.11.0.86
 numpy==2.4.6
 ultralytics==8.4.228
+easyocr==1.7.2
 # .venv/bin/python -c "from ultralytics import YOLO; YOLO('yolo11s.pt')"
